@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS events (
   enable_waitlist       BOOLEAN DEFAULT FALSE,
   created_at            TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   updated_at            TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_events_status (status),
+  INDEX idx_events_date   (date_start),
   FOREIGN KEY (organizer_id) REFERENCES users(id) ON DELETE CASCADE,
   FOREIGN KEY (category_id) REFERENCES event_categories(id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
@@ -144,13 +146,13 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
 ) ENGINE=InnoDB;
 
 -- ── INDEXES ──────────────────────────────────────────────────────
-CREATE INDEX idx_events_organizer    ON events(organizer_id);
-CREATE INDEX idx_events_category     ON events(category_id);
-CREATE INDEX idx_events_status       ON events(status);
-CREATE INDEX idx_events_date         ON events(date_start);
-CREATE INDEX idx_registrations_event ON registrations(event_id);
-CREATE INDEX idx_registrations_user  ON registrations(user_id);
-CREATE INDEX idx_users_email         ON users(email);
+-- idx_events_status and idx_events_date are declared inside CREATE TABLE
+-- events, so re-running this script no longer fails with "Duplicate key name".
+-- The other lookups are already covered without extra indexes:
+--   users(email)                 → UNIQUE constraint
+--   registrations(event_id, …)   → UNIQUE (event_id, user_id), leftmost prefix
+--   events(organizer_id), events(category_id), registrations(user_id)
+--                                → InnoDB auto-indexes every FOREIGN KEY column
 
 -- ── DEFAULT CATEGORIES ───────────────────────────────────────────
 INSERT INTO event_categories (name, description, icon, color) VALUES
@@ -208,7 +210,7 @@ SELECT
         SELECT COUNT(*)
         FROM   registrations r
         WHERE  r.event_id = e.id
-          AND  r.status != 'cancelled'
+          AND  r.status NOT IN ('cancelled','waitlist')
     )                AS attendee_count,
     CASE
         WHEN e.date_end < NOW()        THEN 'ended'
@@ -230,17 +232,22 @@ SELECT
     CONCAT(u.first_name, ' ', IFNULL(u.last_name, '')) AS full_name,
     u.initials,
     u.created_at                                        AS member_since,
-    COUNT(DISTINCT e.id)                                AS events_hosted,
-    COUNT(DISTINCT r.id)                                AS events_attended,
-    IFNULL(SUM(CASE WHEN e2.organizer_id = u.id
-                     AND reg2.status != 'cancelled'
-                    THEN reg2.payment_amount ELSE 0 END), 0) AS total_revenue_earned
-FROM  users u
-LEFT JOIN events       e    ON e.organizer_id = u.id
-LEFT JOIN registrations r   ON r.user_id = u.id AND r.status != 'cancelled'
-LEFT JOIN events       e2   ON e2.organizer_id = u.id
-LEFT JOIN registrations reg2 ON reg2.event_id = e2.id
-GROUP BY u.id, u.email, u.first_name, u.last_name, u.initials, u.created_at;
+    -- Each metric is its own scalar subquery. Joining events and registrations
+    -- twice and then GROUP BY multiplies rows (join fan-out), which inflated
+    -- total_revenue_earned by (#events hosted × #events attended).
+    (SELECT COUNT(*)
+       FROM events e
+      WHERE e.organizer_id = u.id)                      AS events_hosted,
+    (SELECT COUNT(*)
+       FROM registrations r
+      WHERE r.user_id = u.id
+        AND r.status != 'cancelled')                    AS events_attended,
+    (SELECT IFNULL(SUM(reg.payment_amount), 0)
+       FROM registrations reg
+       JOIN events e2 ON reg.event_id = e2.id
+      WHERE e2.organizer_id = u.id
+        AND reg.status != 'cancelled')                  AS total_revenue_earned
+FROM  users u;
 
 
 -- ── VIEW: v_registration_details ─────────────────────────────────
@@ -349,21 +356,24 @@ AFTER UPDATE ON events
 FOR EACH ROW
 BEGIN
     IF NEW.status = 'cancelled' AND OLD.status != 'cancelled' THEN
-        -- Cancel every active registration for this event
-        UPDATE registrations
-        SET    status = 'cancelled',
-               updated_at = NOW()
-        WHERE  event_id = NEW.id
-          AND  status != 'cancelled';
-
-        -- Notify each affected attendee
+        -- Notify each affected attendee FIRST, while we can still tell who
+        -- was active. (After the UPDATE below every row is 'cancelled', so
+        -- people who had already cancelled earlier would be notified too.)
         INSERT INTO notifications (user_id, title, message)
         SELECT
             r.user_id,
             'Event Cancelled',
             CONCAT('"', NEW.title, '" has been cancelled by the organiser. Your registration has been removed.')
         FROM registrations r
-        WHERE r.event_id = NEW.id;
+        WHERE r.event_id = NEW.id
+          AND r.status != 'cancelled';
+
+        -- Then cancel every active registration for this event
+        UPDATE registrations
+        SET    status = 'cancelled',
+               updated_at = NOW()
+        WHERE  event_id = NEW.id
+          AND  status != 'cancelled';
     END IF;
 END$$
 
@@ -424,8 +434,10 @@ DELIMITER $$
 
 -- ── PROCEDURE: sp_safe_register ───────────────────────────────────
 -- Atomically registers a user for an event.
--- Checks: event exists & published, not past, not organizer,
---         not already registered, capacity not exceeded.
+-- Checks: event exists & published, not past, registration deadline,
+--         not organizer, not already registered, capacity.
+-- Full event + enable_waitlist → registered with status 'waitlist'.
+-- require_approval             → registered with status 'pending'.
 -- On success: inserts registration (triggers fire automatically).
 -- On any failure: rolls back — no partial writes.
 --
@@ -442,10 +454,15 @@ BEGIN
     DECLARE v_capacity       INT;
     DECLARE v_attendee_count INT;
     DECLARE v_date_end       DATETIME;
+    DECLARE v_deadline       DATETIME;
     DECLARE v_status         VARCHAR(20);
     DECLARE v_price          DECIMAL(10,2);
+    DECLARE v_waitlist       BOOLEAN;
+    DECLARE v_approval       BOOLEAN;
+    DECLARE v_reg_status     VARCHAR(20);
     DECLARE v_pay_status     VARCHAR(20);
     DECLARE v_existing       INT DEFAULT 0;
+    DECLARE v_is_full        BOOLEAN DEFAULT FALSE;
     DECLARE exit handler FOR SQLEXCEPTION
     BEGIN
         ROLLBACK;
@@ -455,8 +472,10 @@ BEGIN
     START TRANSACTION;
 
         -- 1. Fetch event details
-        SELECT organizer_id, capacity, date_end, status, price
-        INTO   v_organizer_id, v_capacity, v_date_end, v_status, v_price
+        SELECT organizer_id, capacity, date_end, registration_deadline,
+               status, price, enable_waitlist, require_approval
+        INTO   v_organizer_id, v_capacity, v_date_end, v_deadline,
+               v_status, v_price, v_waitlist, v_approval
         FROM   events
         WHERE  id = p_event_id
         FOR UPDATE;               -- row-level lock to prevent race conditions
@@ -470,6 +489,9 @@ BEGIN
         ELSEIF v_date_end < NOW() THEN
             ROLLBACK;
             SET p_message = 'ERROR: This event has already ended.';
+        ELSEIF v_deadline IS NOT NULL AND v_deadline < NOW() THEN
+            ROLLBACK;
+            SET p_message = 'ERROR: Registration deadline has passed.';
         ELSEIF v_organizer_id = p_user_id THEN
             ROLLBACK;
             SET p_message = 'ERROR: You cannot register for your own event.';
@@ -483,26 +505,43 @@ BEGIN
                 ROLLBACK;
                 SET p_message = 'ERROR: You are already registered for this event.';
             ELSE
-                -- 3. Check capacity (if set)
+                -- 3. Check capacity (if set). Waitlisted rows don't hold a seat.
                 IF v_capacity IS NOT NULL THEN
                     SELECT COUNT(*) INTO v_attendee_count
                     FROM registrations
-                    WHERE event_id = p_event_id AND status != 'cancelled';
+                    WHERE event_id = p_event_id
+                      AND status NOT IN ('cancelled','waitlist');
 
-                    IF v_attendee_count >= v_capacity THEN
-                        ROLLBACK;
-                        SET p_message = 'ERROR: This event is fully booked.';
-                    END IF;
+                    SET v_is_full = (v_attendee_count >= v_capacity);
                 END IF;
 
-                -- 4. All checks passed — insert registration
-                SET v_pay_status = IF(v_price > 0, 'pending', 'free');
+                -- Previously the "fully booked" branch rolled back but then
+                -- fell through to the INSERT + COMMIT below, so capacity was
+                -- never actually enforced. The INSERT now only runs in ELSE.
+                IF v_is_full AND NOT v_waitlist THEN
+                    ROLLBACK;
+                    SET p_message = 'ERROR: This event is fully booked.';
+                ELSE
+                    -- 4. All checks passed — insert registration
+                    IF v_is_full THEN
+                        SET v_reg_status = 'waitlist';
+                        SET v_pay_status = 'free';
+                    ELSE
+                        SET v_reg_status = IF(v_approval, 'pending', 'confirmed');
+                        SET v_pay_status = IF(v_price > 0, 'pending', 'free');
+                    END IF;
 
-                INSERT INTO registrations (event_id, user_id, payment_amount, payment_status)
-                VALUES (p_event_id, p_user_id, v_price, v_pay_status);
+                    INSERT INTO registrations (event_id, user_id, status, payment_amount, payment_status)
+                    VALUES (p_event_id, p_user_id, v_reg_status,
+                            IF(v_is_full, 0, v_price), v_pay_status);
 
-                COMMIT;
-                SET p_message = 'SUCCESS: Registered successfully.';
+                    COMMIT;
+                    SET p_message = CASE v_reg_status
+                        WHEN 'waitlist' THEN 'SUCCESS: Event is full — added to the waitlist.'
+                        WHEN 'pending'  THEN 'SUCCESS: Registration submitted for organiser approval.'
+                        ELSE                 'SUCCESS: Registered successfully.'
+                    END;
+                END IF;
             END IF;
         END IF;
 END$$
