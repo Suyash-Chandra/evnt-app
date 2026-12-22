@@ -1,6 +1,6 @@
 # Evnt - Event Booking Platform
 
-A modern, full-stack event booking platform built with Node.js, Express, SQLite, and vanilla JavaScript. This platform allows users to discover, register for, and host events with proper database integration and authentication.
+A modern, full-stack event booking platform built with Node.js, Express, MySQL, and vanilla JavaScript. This platform allows users to discover, register for, and host events with proper database integration and authentication.
 
 ## 🚀 Features
 
@@ -17,8 +17,8 @@ A modern, full-stack event booking platform built with Node.js, Express, SQLite,
 - **Event Updates**: Edit or cancel events as needed
 
 ### Technical Features
-- **Database Integration**: Full SQLite database with proper SQL schema
-- **Authentication**: JWT-based auth with Google OAuth support
+- **Database Integration**: MySQL schema with views, triggers and transactional stored procedures
+- **Authentication**: JWT-based auth (httpOnly cookie) with forgot/reset password
 - **RESTful API**: Clean, documented API endpoints
 - **Responsive Design**: Modern UI that works on all devices
 - **Real-time Updates**: Live attendee counts and availability
@@ -28,10 +28,9 @@ A modern, full-stack event booking platform built with Node.js, Express, SQLite,
 ### Backend
 - **Node.js** - Runtime environment
 - **Express.js** - Web framework
-- **SQLite3** - Database
+- **MySQL 8** (via `mysql2`) - Database
 - **JWT** - Authentication tokens
 - **bcryptjs** - Password hashing
-- **Passport.js** - OAuth authentication
 
 ### Frontend
 - **Vanilla JavaScript** - No framework dependencies
@@ -43,51 +42,59 @@ A modern, full-stack event booking platform built with Node.js, Express, SQLite,
 
 ```
 Evnt App/
-├── database.js          # Database setup and schema
+├── schema.sql           # Full MySQL schema: tables, views, triggers, procedures
+├── database.js          # MySQL connection pool + auto-creates core tables on startup
 ├── server.js            # Express server and API routes
 ├── app.js               # Frontend JavaScript application
 ├── index.html           # Main HTML file
 ├── styles.css           # Styles and responsive design
 ├── package.json         # Dependencies and scripts
-├── database.sqlite      # SQLite database file
 └── README.md            # This documentation
 ```
 
 ## 🗄️ Database Schema
 
-The application uses a well-designed SQLite database with the following tables:
+The full schema lives in [`schema.sql`](schema.sql) (MySQL 8, InnoDB, utf8mb4). It is safe to re-run.
 
-### Users Table
-- User authentication and profile information
-- Support for both email/password and Google OAuth
-- Role-based access control (member, organizer, admin)
+### Tables
+| Table | Purpose |
+|-------|---------|
+| `users` | Accounts, profile info, role (`member` / `admin`) |
+| `event_categories` | Pre-defined categories with icon and colour |
+| `events` | Event details, mode, dates, capacity, price, status, waitlist / approval flags |
+| `event_images` | Extra images per event |
+| `registrations` | Who registered for what — status, payment amount/status; one row per (event, user) |
+| `payments` | Payment records linked to registrations |
+| `event_reviews` | 1–5 star ratings and reviews (`CHECK` constraint) |
+| `notifications` | In-app notifications |
+| `password_reset_tokens` | One-time tokens for the forgot-password flow |
+| `registration_audit` | Append-only log of registrations and cancellations, written only by triggers |
 
-### Events Table
-- Comprehensive event information
-- Category and type classification
-- Pricing and capacity management
-- Status tracking (draft, published, cancelled, completed)
+### Views
+- **`v_event_summary`** — events joined with organiser, category and live attendee count, plus `upcoming` / `ongoing` / `ended` status
+- **`v_user_stats`** — per-user events hosted, events attended and revenue earned
+- **`v_registration_details`** — attendee list joined with user and event info (for exports)
 
-### Registrations Table
-- User event registrations
-- Payment status tracking
-- Registration history
+### Triggers
+- **`trg_notify_organizer_on_registration`** — notifies the organiser when someone registers
+- **`trg_auto_cancel_registrations_on_event_cancel`** — when an event is cancelled, notifies active attendees and cancels their registrations
+- **`trg_audit_on_registration_insert`** / **`trg_audit_on_registration_cancel`** — write to `registration_audit`
 
-### Event Categories Table
-- Pre-defined event categories
-- Color coding and icons
-- Category management
+### Stored procedures (with transactions)
+- **`sp_safe_register(user_id, event_id, @msg)`** — locks the event row (`SELECT … FOR UPDATE`), checks status, end date, deadline, organiser, duplicates and capacity, then inserts as `confirmed`, `pending` (approval required) or `waitlist` (full + waitlist enabled). Any failure rolls back.
+- **`sp_cancel_event_safely(organizer_id, event_id, @msg)`** — verifies ownership and cancels the event atomically; the trigger above handles attendees.
 
-### User Profiles Table
-- Extended user information
-- Professional details
-- Preferences and interests
+```sql
+CALL sp_safe_register(2, 1, @msg);
+SELECT @msg;
+```
 
 ## 🔧 Installation & Setup
 
 ### Prerequisites
-- Node.js (v14 or higher)
-- npm or yarn
+- Node.js (v18 or higher)
+- npm
+- MySQL 8 (local, or a hosted MySQL with SSL)
 
 ### Installation Steps
 
@@ -106,19 +113,29 @@ The application uses a well-designed SQLite database with the following tables:
    ```
    PORT=3000
    JWT_SECRET=your-secret-key
-   SESSION_SECRET=your-session-secret
-   GOOGLE_CLIENT_ID=your-google-client-id
-   GOOGLE_CLIENT_SECRET=your-google-client-secret
+   DB_HOST=localhost
+   DB_PORT=3306
+   DB_USER=root
+   DB_PASSWORD=your-mysql-password
+   DB_NAME=evnt_db
+   DB_SSL=false        # set to true for hosted MySQL that requires SSL
    ```
 
-4. **Start the application**
+4. **Create the database**
+   Run `schema.sql` once (MySQL Workbench: *File → Open SQL Script → Run All*, or from a terminal):
+   ```bash
+   mysql -u root -p < schema.sql
+   ```
+   The server also auto-creates the core tables on startup, but the views, triggers and stored procedures only come from `schema.sql`.
+
+5. **Start the application**
    ```bash
    npm start
    # or
    node server.js
    ```
 
-5. **Access the application**
+6. **Access the application**
    Open your browser and navigate to `http://localhost:3000`
 
 ## 📚 API Documentation
@@ -132,8 +149,7 @@ Register a new user account.
   "email": "user@example.com",
   "password": "password123",
   "firstName": "John",
-  "lastName": "Doe",
-  "role": "member" // optional: "member", "organizer", "admin"
+  "lastName": "Doe"
 }
 ```
 
@@ -152,6 +168,12 @@ Get current user information (requires authentication).
 #### POST /api/auth/logout
 Logout and clear authentication token.
 
+#### POST /api/auth/forgot-password
+Request a password reset token. Body: `{ "email": "user@example.com" }`
+
+#### POST /api/auth/reset-password
+Set a new password using the token. Body: `{ "token": "...", "newPassword": "..." }`
+
 ### Event Endpoints
 
 #### GET /api/events
@@ -168,7 +190,7 @@ Query parameters:
 Get detailed information about a specific event.
 
 #### POST /api/events
-Create a new event (requires authentication, organizer role).
+Create a new event (requires authentication).
 ```json
 {
   "title": "Event Title",
@@ -199,11 +221,19 @@ Register a user for an event (requires authentication).
 #### DELETE /api/events/:id/register
 Cancel event registration (requires authentication).
 
-#### GET /api/organizer/events
-Get events hosted by the current user (requires authentication).
+#### GET /api/events/:id/registration-status
+Whether the current user is registered for an event (requires authentication).
 
-#### GET /api/participant/registrations
-Get events the user is registered for (requires authentication).
+### Dashboard Endpoints
+
+#### GET /api/user/dashboard
+Organiser dashboard stats and hosted events (requires authentication).
+
+#### GET /api/user/registered-events
+Events the current user is registered for (requires authentication).
+
+#### GET /api/user/attendees
+Attendees across the current user's events (requires authentication).
 
 ### User Endpoints
 
@@ -263,8 +293,8 @@ The application features a fully responsive design that works seamlessly across:
    - Set up SSL certificates
 
 2. **Database Migration**
-   - The database schema is automatically created on first run
-   - Consider using a production-grade database for scaling
+   - Run `schema.sql` against the production MySQL database
+   - Core tables are also created automatically on first run
 
 3. **Process Management**
    - Use PM2 or similar for process management
@@ -273,7 +303,7 @@ The application features a fully responsive design that works seamlessly across:
 ### Docker Deployment (Optional)
 
 ```dockerfile
-FROM node:16-alpine
+FROM node:20-alpine
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --only=production
@@ -295,8 +325,9 @@ This project is provided as-is for educational and demonstration purposes.
 ### Common Issues
 
 1. **Database Connection Errors**
-   - Ensure SQLite3 is properly installed
-   - Check file permissions for database.sqlite
+   - Make sure MySQL is running and the `DB_*` values in `.env` are correct
+   - The startup log shows `✅ MySQL connected` or the exact connection error
+   - For hosted MySQL that requires SSL, set `DB_SSL=true`
 
 2. **Authentication Issues**
    - Verify JWT_SECRET is set in environment
@@ -306,9 +337,8 @@ This project is provided as-is for educational and demonstration purposes.
    - Change PORT in environment variables
    - Check if port 3000 is already in use
 
-4. **Google OAuth Issues**
-   - Verify Google Client ID and Secret
-   - Ensure correct callback URL configuration
+4. **Stored procedure / trigger not found**
+   - Run `schema.sql` — the server's auto-setup only creates tables
 
 ### Development Tips
 
